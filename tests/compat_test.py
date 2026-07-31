@@ -27,6 +27,7 @@ def load_module():
     sys.modules["keep_codex_fast_compat"] = module
     assert spec.loader is not None
     spec.loader.exec_module(module)
+    module._codex_processes_running_impl = module.codex_processes_running
     module.codex_processes_running = lambda: []
     module.top_node_processes = lambda details=False: module.report("top_node_processes skipped")
     return module
@@ -139,6 +140,7 @@ def create_current_home(root: Path) -> tuple[Path, dict[str, str]]:
 def args_for(home: Path, backup: Path, **overrides):
     values = {
         "apply": False,
+        "dry_run_apply": False,
         "backup_only": False,
         "details": False,
         "wait_for_codex_exit": False,
@@ -261,6 +263,55 @@ def test_process_probe_failure_blocks_apply(module) -> None:
         module.codex_processes_running = lambda: []
 
 
+def test_dry_run_apply_blocks_without_writes(module) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        home, _ = create_current_home(root)
+        before = digest_tree(home)
+        module.codex_processes_running = lambda: ["active-codex"]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = module.run(
+                args_for(
+                    home,
+                    root / "backup",
+                    dry_run_apply=True,
+                    archive_sessions=True,
+                    repair_thread_metadata_bloat=True,
+                    rotate_logs=True,
+                )
+            )
+        assert result == 3
+        assert digest_tree(home) == before
+        assert not (root / "backup").exists()
+        assert "requested_mode apply-dry-run" in output.getvalue()
+        assert "apply_skipped_codex_running" in output.getvalue()
+        module.codex_processes_running = lambda: []
+
+
+def test_macos_process_guard_detects_wrappers_without_matching_maintenance(module) -> None:
+    samples = """\
+  101 codex            /opt/homebrew/bin/codex exec --full-auto
+  102 node             /opt/homebrew/bin/node /opt/homebrew/bin/codex --cd /Users/minwoopark/Workspace/TM-Krosiny-OS
+  103 codex-aarch64-ap /Users/minwoopark/.local/share/codex/vendor/aarch64-apple-darwin/codex exec
+  104 Python           /usr/bin/python3 /private/tmp/keep-codex-fast-review/scripts/keep_codex_fast.py --apply
+  105 zsh              /bin/zsh -lc python3 scripts/keep_codex_fast.py
+"""
+    original_system = module.platform.system
+    original_check_output = module.subprocess.check_output
+    try:
+        module.platform.system = lambda: "Darwin"
+        module.subprocess.check_output = lambda *args, **kwargs: samples
+        hits = module._codex_processes_running_impl()
+    finally:
+        module.platform.system = original_system
+        module.subprocess.check_output = original_check_output
+    assert len(hits) == 3
+    assert any("/opt/homebrew/bin/codex" in hit for hit in hits)
+    assert any("vendor/aarch64-apple-darwin/codex" in hit for hit in hits)
+    assert all("keep_codex_fast.py" not in hit for hit in hits)
+
+
 def test_move_failure_preserves_home(module) -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -312,6 +363,8 @@ def main() -> int:
     test_report_is_read_only(module)
     test_apply_restore_and_idempotency(module)
     test_process_probe_failure_blocks_apply(module)
+    test_dry_run_apply_blocks_without_writes(module)
+    test_macos_process_guard_detects_wrappers_without_matching_maintenance(module)
     test_move_failure_preserves_home(module)
     test_cp949_console_is_safe(module)
     print("compat tests passed")
