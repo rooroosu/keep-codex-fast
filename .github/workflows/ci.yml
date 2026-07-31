@@ -9,6 +9,9 @@ on:
 jobs:
   validate:
     name: Validate skill and safety
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
