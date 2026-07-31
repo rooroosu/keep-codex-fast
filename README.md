@@ -13,8 +13,8 @@ The rule is simple:
 ## Three Modes
 
 - **Inspect:** report-only, no writes.
-- **Maintain:** normal apply; backs up, archives old sessions, moves stale worktrees, rotates logs, prunes dead config, and normalizes paths. It does not trim thread title/preview metadata.
-- **Optional repair:** only with `--apply --repair-thread-metadata-bloat`; shortens oversized SQLite display title/preview metadata after backup. The transcript stays intact.
+- **Maintain:** `--apply` plus explicit action flags. No maintenance action runs from `--apply` alone.
+- **Optional repair:** only with `--apply --repair-thread-metadata-bloat`; shortens oversized canonical SQLite preview metadata and implicit fallback titles after backup. Names, full first messages, and transcripts stay intact.
 
 ## Who This Is For
 
@@ -106,13 +106,13 @@ If Codex is currently running, do not mutate local state. Tell me to close Codex
 
 Some Codex builds can store a full first user prompt as both the thread title and the list preview. When those fields grow into hundreds of thousands of characters, thread navigation can become sluggish even before a large chat is opened.
 
-The script reports title and preview payload size in report mode and normal apply mode. It does not trim this metadata unless you explicitly opt in:
+The script reports title and preview payload size in report mode and apply mode. It does not trim this metadata unless you explicitly opt in:
 
 ```bash
 python scripts/keep_codex_fast.py --apply --repair-thread-metadata-bloat
 ```
 
-With that flag, after backing up and only when Codex is not running, it trims active SQLite title/preview metadata to bounded display values. It also appends repaired titles to `session_index.jsonl`, which matches current Codex name-update storage.
+With that flag, after backing up and only when Codex is not running, it trims the current canonical `preview` field and only trims a title when it is an implicit copy of the preview or first message. It preserves `name` and the full `first_user_message`.
 
 This does not remove the actual conversation transcript. The full rollout JSONL remains available unless you separately archive the session.
 
@@ -177,10 +177,10 @@ python scripts/keep_codex_fast.py --backup-only
 
 Backup folders can contain private local Codex metadata. Keep them on your machine, and do not publish or share them unless you have reviewed what is inside.
 
-Apply core maintenance actions. This does not trim thread title/preview metadata:
+Archive sessions older than 30 days and rotate large logs. Each mutation needs its own flag:
 
 ```bash
-python scripts/keep_codex_fast.py --apply --archive-older-than-days 10 --worktree-older-than-days 7
+python scripts/keep_codex_fast.py --apply --archive-sessions --rotate-logs --archive-older-than-days 30
 ```
 
 Optionally repair oversized title/preview metadata only when the report recommends it:
@@ -189,7 +189,15 @@ Optionally repair oversized title/preview metadata only when the report recommen
 python scripts/keep_codex_fast.py --apply --repair-thread-metadata-bloat
 ```
 
-Wait for Codex to exit before applying:
+Worktree movement, config pruning, and path normalization remain separate opt-ins:
+
+```bash
+python scripts/keep_codex_fast.py --apply --move-stale-worktrees
+python scripts/keep_codex_fast.py --apply --prune-config
+python scripts/keep_codex_fast.py --apply --normalize-extended-paths
+```
+
+Wait up to five minutes for Codex to exit before applying:
 
 ```bash
 python scripts/keep_codex_fast.py --apply --wait-for-codex-exit

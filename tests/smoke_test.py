@@ -94,6 +94,7 @@ def assert_report_mode(module) -> None:
             backup_only=False,
             details=False,
             wait_for_codex_exit=False,
+            wait_timeout_seconds=1,
             codex_home=str(paths["codex_home"]),
             backup_root=str(backup),
             archive_older_than_days=10,
@@ -102,6 +103,11 @@ def assert_report_mode(module) -> None:
             thread_title_limit=120,
             thread_preview_limit=240,
             repair_thread_metadata_bloat=False,
+            archive_sessions=False,
+            normalize_extended_paths=False,
+            prune_config=False,
+            move_stale_worktrees=False,
+            rotate_logs=False,
         )
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -132,6 +138,7 @@ def assert_backup_only_mode(module) -> None:
             backup_only=True,
             details=False,
             wait_for_codex_exit=False,
+            wait_timeout_seconds=1,
             codex_home=str(paths["codex_home"]),
             backup_root=str(backup),
             archive_older_than_days=10,
@@ -140,6 +147,11 @@ def assert_backup_only_mode(module) -> None:
             thread_title_limit=120,
             thread_preview_limit=240,
             repair_thread_metadata_bloat=False,
+            archive_sessions=False,
+            normalize_extended_paths=False,
+            prune_config=False,
+            move_stale_worktrees=False,
+            rotate_logs=False,
         )
         assert module.run(args) == 0
         assert paths["rollout"].exists(), "backup-only mode must not move sessions"
@@ -188,6 +200,7 @@ def assert_apply_mode(module) -> None:
             backup_only=False,
             details=False,
             wait_for_codex_exit=False,
+            wait_timeout_seconds=1,
             codex_home=str(paths["codex_home"]),
             backup_root=str(backup),
             archive_older_than_days=10,
@@ -196,6 +209,11 @@ def assert_apply_mode(module) -> None:
             thread_title_limit=120,
             thread_preview_limit=240,
             repair_thread_metadata_bloat=True,
+            archive_sessions=True,
+            normalize_extended_paths=True,
+            prune_config=True,
+            move_stale_worktrees=True,
+            rotate_logs=True,
         )
         assert module.run(args) == 0
 
@@ -210,7 +228,7 @@ def assert_apply_mode(module) -> None:
         assert archived_at is not None
         assert "archived_sessions" in rollout_path
         assert cwd == r"C:\DefinitelyMissingKeepCodexFast"
-        assert len(title) <= 120
+        assert len(title) > 120, "explicit titles must not be rewritten"
         assert len(preview) <= 240
         assert not paths["rollout"].exists()
         assert not paths["worktree"].exists()
@@ -223,9 +241,10 @@ def assert_apply_mode(module) -> None:
         assert (backup / "moved-sessions.jsonl").exists()
         assert (backup / "thread-metadata-repairs.jsonl").exists()
         assert (backup / "moved-worktrees.jsonl").exists()
-        session_index = paths["codex_home"] / "session_index.jsonl"
-        assert session_index.exists()
-        assert "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" in session_index.read_text(encoding="utf-8")
+        assert (backup / "restore-worktrees.py").exists()
+        assert (backup / "moved-logs.jsonl").exists()
+        assert (backup / "restore-logs.py").exists()
+        assert not (paths["codex_home"] / "session_index.jsonl").exists()
 
 
 def assert_normal_apply_does_not_repair_thread_metadata(module) -> None:
@@ -237,6 +256,7 @@ def assert_normal_apply_does_not_repair_thread_metadata(module) -> None:
             backup_only=False,
             details=False,
             wait_for_codex_exit=False,
+            wait_timeout_seconds=1,
             codex_home=str(paths["codex_home"]),
             backup_root=str(backup),
             archive_older_than_days=10,
@@ -245,6 +265,11 @@ def assert_normal_apply_does_not_repair_thread_metadata(module) -> None:
             thread_title_limit=120,
             thread_preview_limit=240,
             repair_thread_metadata_bloat=False,
+            archive_sessions=True,
+            normalize_extended_paths=True,
+            prune_config=True,
+            move_stale_worktrees=True,
+            rotate_logs=False,
         )
         assert module.run(args) == 0
 

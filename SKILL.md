@@ -31,8 +31,8 @@ Primary principle: preserve continuity before applying changes. For active repo 
 There are three modes:
 
 - Inspect: report-only, no writes.
-- Maintain: normal `--apply`; backs up, archives old sessions, moves stale worktrees, rotates logs, prunes dead config, and normalizes paths. It does not trim thread title/preview metadata.
-- Optional repair: `--apply --repair-thread-metadata-bloat`; shortens oversized SQLite display title/preview metadata after backup. The rollout transcript stays intact.
+- Maintain: `--apply` plus explicit action flags. `--apply` alone creates a backup but performs no maintenance action.
+- Optional repair: `--apply --repair-thread-metadata-bloat`; shortens the canonical SQLite preview and implicit fallback titles after backup. Names, full first messages, and rollout transcripts stay intact.
 
 ## Default Workflow
 
@@ -60,7 +60,7 @@ python scripts/keep_codex_fast.py
 6. If the user wants to apply the recommended maintenance, ask them to close Codex or use `--wait-for-codex-exit`, then run:
 
 ```bash
-python scripts/keep_codex_fast.py --apply --archive-older-than-days 10 --worktree-older-than-days 7
+python scripts/keep_codex_fast.py --apply --archive-sessions --rotate-logs --archive-older-than-days 30
 ```
 
 7. Verify after applying:
@@ -76,22 +76,22 @@ python scripts/keep_codex_fast.py
 
 If the user wants automation and the Codex app automation tool is available, create only a recurring report/reminder automation. Do not recommend recurring mutating maintenance, because automation cannot know whether the user created handoffs. The prompt must say not to pass `--apply`, not to archive/move/prune/rotate/normalize/delete/mutate local state, and to remind the user that manual apply should happen only after handoffs are confirmed and Codex is closed.
 
-## What Apply Does
+## What Explicit Apply Actions Do
 
-- Backs up important metadata to `~/Documents/Codex/codex-backups/keep-codex-fast-*`.
-- Archives old non-pinned sessions to `~/.codex/archived_sessions/`.
-- Normalizes Windows extended paths like `\\?\C:\...` inside local SQLite text fields.
-- Prunes missing/temp project blocks from `config.toml` and writes UTF-8 without BOM.
-- Moves stale worktrees to `~/.codex/archived_worktrees/`.
-- Rotates `logs_2.sqlite*` into `~/.codex/archived_logs/` only when above the threshold.
+- Every allowed apply first backs up important metadata to `~/Documents/Codex/codex-backups/keep-codex-fast-*`.
+- `--archive-sessions` archives old non-pinned sessions to `~/.codex/archived_sessions/`.
+- `--normalize-extended-paths` normalizes supported Windows extended path fields.
+- `--prune-config` prunes missing/temp project blocks from `config.toml`.
+- `--move-stale-worktrees` moves stale worktrees and writes a restore script.
+- `--rotate-logs` rotates `logs_2.sqlite*` and writes a restore script.
 - Reports heavy Node processes without killing them.
-- Reports pathological active thread titles and `first_user_message` previews. It only repairs them when the user explicitly opts in with `--repair-thread-metadata-bloat`.
+- Reports pathological active thread titles and the current canonical `preview` field. It repairs the canonical preview only when the user explicitly opts in with `--repair-thread-metadata-bloat`.
 
 Report mode does none of those mutations. It only prints counts and pseudonymous candidates. Use `--details` when raw IDs, titles, or paths are needed for diagnosis.
 
 ## Recommended Policy
 
-- Keep only the last 7-10 days of non-pinned chats active.
+- Start with a 30-day archive pilot. Shorter retention requires a separate evidence-based decision.
 - Use handoff docs for important old threads.
 - Start fresh threads from handoff docs instead of repeatedly resuming giant chats.
 - Run weekly maintenance if Codex is used daily across many repos/terminals.
@@ -101,7 +101,7 @@ Report mode does none of those mutations. It only prints counts and pseudonymous
 
 ## Thread Metadata Bloat
 
-Codex Desktop can become slow when `threads.title` or `threads.first_user_message` stores a full prompt/history-sized value instead of a display title or preview. This affects the thread list/navigation path before the UI renders anything.
+Codex Desktop can become slow when the canonical `threads.preview` or an implicit fallback `threads.title` stores a full prompt/history-sized value instead of bounded display metadata. This affects the thread list/navigation path before the UI renders anything.
 
 The script reports active thread count, total title/preview characters, maximum title/preview length, active titles over the configured title limit, and active previews over the configured preview limit and over 10k characters.
 
@@ -111,7 +111,7 @@ Normal apply mode reports metadata-bloat candidates but does not repair them. If
 python scripts/keep_codex_fast.py --apply --repair-thread-metadata-bloat
 ```
 
-That bounds active `threads.title` and `threads.first_user_message` values. Defaults are 120 characters for titles and 240 characters for previews. It also appends repaired titles to `session_index.jsonl`, matching current upstream name-update storage, so reconciliation/name lookup does not immediately prefer the old full-message fallback.
+That bounds active `threads.preview` values to 240 characters by default. It bounds a title to 120 characters only when the title is an implicit copy of the preview or first message. It preserves `threads.name`, pinned-thread metadata, and the full `threads.first_user_message`.
 
 The targeted repair manifest stores the old full title/preview values so the change can be reversed. Treat `thread-metadata-repairs.jsonl`, `restore-thread-metadata.py`, and the whole backup folder as private local artifacts.
 
@@ -202,6 +202,6 @@ Avoid these behaviors:
 
 Tell users this does not permanently delete chats, worktrees, or logs. It moves them into archive folders and writes restore helpers. The only removed content is stale metadata, such as project entries pointing to folders that no longer exist, and even that happens after backing up `config.toml`.
 
-Also tell users that thread title/preview bloat repair is not part of normal apply. Normal use only reports title/preview bloat. Recommend `--repair-thread-metadata-bloat` only as an optional extra when the report shows large metadata payloads and the user understands that SQLite display metadata will be shortened while the real transcript remains in rollout JSONL.
+Also tell users that thread metadata repair is never implicit. Normal use only reports metadata bloat. Recommend `--repair-thread-metadata-bloat` only as an optional extra when the report shows large metadata payloads and the user understands that canonical SQLite preview metadata will be shortened while `name`, `first_user_message`, and the real rollout transcript remain intact.
 
 Also tell users backup folders can contain private local Codex metadata, including old thread titles and first-message previews. They should keep backups local and avoid publishing or sharing them unless they have reviewed what is inside.
