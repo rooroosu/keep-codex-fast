@@ -33,6 +33,7 @@ TEMP_PROJECT_RE = re.compile(
 )
 DEFAULT_TITLE_LIMIT = 120
 DEFAULT_PREVIEW_LIMIT = 240
+CODEX_EXECUTABLE_NAMES = {"codex", "codex.exe"}
 
 
 @dataclass
@@ -147,6 +148,22 @@ def remove_empty_tree(root: Path) -> None:
         pass
 
 
+def command_contains_codex_executable(args: str) -> bool:
+    """Return whether a process command line invokes a Codex executable.
+
+    On macOS, ``ps comm`` is commonly truncated and the Codex CLI is often a
+    Node wrapper whose actual Codex executable appears only in ``args``.  Token
+    matching avoids treating this maintenance script (``keep_codex_fast.py``)
+    as the CLI merely because its filename contains "codex".
+    """
+    tokens = re.findall(r'''"[^"]*"|'[^']*'|\S+''', args)
+    for token in tokens:
+        executable = token.strip("\"'")
+        if Path(executable).name.lower() in CODEX_EXECUTABLE_NAMES:
+            return True
+    return False
+
+
 def codex_processes_running() -> list[str]:
     system = platform.system()
     try:
@@ -180,7 +197,7 @@ def codex_processes_running() -> list[str]:
                     hits.append(f"{pid} {name}")
             return hits
         output = subprocess.check_output(
-            ["ps", "-axo", "pid=,comm=,args="],
+            ["ps", "-axww", "-o", "pid=,comm=,args="],
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -192,7 +209,7 @@ def codex_processes_running() -> list[str]:
                 continue
             comm = Path(parts[1]).name.lower()
             lower = line.lower()
-            is_cli = comm == "codex"
+            is_cli = comm in CODEX_EXECUTABLE_NAMES or command_contains_codex_executable(parts[2] if len(parts) == 3 else "")
             is_desktop = "openai.codex" in lower or "codex desktop" in lower
             if is_cli or is_desktop:
                 hits.append(line.strip())
@@ -990,10 +1007,11 @@ def run(args: argparse.Namespace) -> int:
     backup_root = backup_root.resolve()
 
     running = codex_processes_running()
+    apply_requested = args.apply or args.dry_run_apply
     if args.apply and running and args.wait_for_codex_exit:
         report("waiting_for_codex_exit")
         running = wait_for_codex_exit(args.wait_timeout_seconds)
-    blocked_apply = bool(args.apply and running)
+    blocked_apply = bool(apply_requested and running)
 
     action_requested = any(
         (
@@ -1008,7 +1026,9 @@ def run(args: argparse.Namespace) -> int:
     apply_allowed = bool(args.apply and not running)
     effective_apply = bool(apply_allowed and action_requested)
     effective_backup = bool(apply_allowed or args.backup_only)
-    requested_mode = "apply" if args.apply else "backup-only" if args.backup_only else "report"
+    requested_mode = (
+        "apply" if args.apply else "apply-dry-run" if args.dry_run_apply else "backup-only" if args.backup_only else "report"
+    )
     effective_mode = "apply" if effective_apply else "backup-only" if effective_backup else "report"
     if args.details:
         report(f"codex_home {codex_home}")
@@ -1024,7 +1044,7 @@ def run(args: argparse.Namespace) -> int:
         report("mode_safety backup_only=true archives=false state_writes=false")
     else:
         report("mode_safety backup_first=true archive_only=true permanent_delete=false")
-    if args.apply and running:
+    if apply_requested and running:
         report("apply_skipped_codex_running")
         for index, proc in enumerate(running, start=1):
             if args.details:
@@ -1032,7 +1052,7 @@ def run(args: argparse.Namespace) -> int:
             else:
                 report(f"blocking_process codex_process_{index:03d}")
 
-    if args.apply and not action_requested:
+    if apply_requested and not action_requested:
         report("apply_no_actions explicit_action_flag_required=true")
 
     if effective_backup:
@@ -1115,6 +1135,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--apply", action="store_true", help="Apply maintenance actions. Default is report-only.")
     parser.add_argument(
+        "--dry-run-apply",
+        action="store_true",
+        help="Exercise the apply safety guard and report actions without writing state or backups.",
+    )
+    parser.add_argument(
         "--backup-only",
         action="store_true",
         help="Create backups without applying maintenance actions. Default report mode writes no files.",
@@ -1174,8 +1199,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Rotate oversized logs_2.sqlite files and write a restore script.",
     )
     args = parser.parse_args(argv)
-    if args.apply and args.backup_only:
-        parser.error("--apply and --backup-only cannot be used together")
+    if sum((args.apply, args.dry_run_apply, args.backup_only)) > 1:
+        parser.error("--apply, --dry-run-apply, and --backup-only are mutually exclusive")
     if args.thread_title_limit < 20:
         parser.error("--thread-title-limit must be at least 20")
     if args.thread_preview_limit < args.thread_title_limit:
