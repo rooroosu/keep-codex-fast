@@ -9,7 +9,15 @@ on:
 jobs:
   validate:
     name: Validate skill and safety
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: windows-latest
+            python: "3.12"
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Check out repository
@@ -18,7 +26,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python }}
 
       - name: Validate skill structure
         run: |
@@ -65,10 +73,21 @@ jobs:
           PY
 
       - name: Python syntax check
-        run: python -m py_compile scripts/keep_codex_fast.py tests/smoke_test.py
+        run: python -m py_compile scripts/keep_codex_fast.py tests/smoke_test.py tests/compat_test.py tests/real_clone_validation.py tests/performance_test.py
 
-      - name: Fake Codex-home smoke test
-        run: python tests/smoke_test.py
+      - name: Fake Codex-home tests without UTF-8 mode
+        env:
+          PYTHONUTF8: "0"
+        run: |
+          python tests/smoke_test.py
+          python tests/compat_test.py
+
+      - name: Fake Codex-home tests with UTF-8 mode
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python tests/smoke_test.py
+          python tests/compat_test.py
 
       - name: Safety scan
         run: |

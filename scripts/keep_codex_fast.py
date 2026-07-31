@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Backup-first Codex local-state maintenance.
 
-Default mode is a read-only, privacy-safe report. Use --apply to archive/move/normalize.
+Default mode is a read-only, privacy-safe report. Apply mode requires explicit
+action flags so a maintenance run cannot mutate unrelated state by surprise.
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ class ThreadMetadataRepair:
     thread_id: str
     old_title: str
     new_title: str
+    preview_column: str
     old_preview: str
     new_preview: str
 
@@ -97,7 +99,9 @@ def mb(value: int) -> str:
 
 
 def report(line: str) -> None:
-    print(line)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    safe = line.encode(encoding, errors="replace").decode(encoding, errors="replace")
+    print(safe)
 
 
 def sqlite_connect(path: Path, *, readonly: bool) -> sqlite3.Connection:
@@ -113,13 +117,54 @@ def canonical_path(path: Path) -> Path:
         return path.absolute()
 
 
+def move_with_retry(source: Path, destination: Path, attempts: int = 5) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    last_error: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            shutil.move(str(source), str(destination))
+            return
+        except OSError as exc:
+            last_error = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.2 * (attempt + 1))
+    if last_error is not None:
+        raise last_error
+
+
+def remove_empty_tree(root: Path) -> None:
+    if not root.exists():
+        return
+    directories = [path for path in root.rglob("*") if path.is_dir()]
+    for path in sorted(directories, key=lambda item: len(item.parts), reverse=True):
+        try:
+            path.rmdir()
+        except OSError:
+            pass
+    try:
+        root.rmdir()
+    except OSError:
+        pass
+
+
 def codex_processes_running() -> list[str]:
     system = platform.system()
     try:
         if system == "Windows":
             output = subprocess.check_output(
-                ["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process | Select-Object Name,ProcessId,CommandLine | ConvertTo-Json -Compress"],
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    (
+                        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); "
+                        "Get-CimInstance Win32_Process | "
+                        "Select-Object Name,ProcessId,CommandLine | ConvertTo-Json -Compress"
+                    ),
+                ],
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 stderr=subprocess.DEVNULL,
             )
             if not output.strip():
@@ -131,22 +176,40 @@ def codex_processes_running() -> list[str]:
                 name = str(row.get("Name") or "")
                 cmd = str(row.get("CommandLine") or "")
                 pid = row.get("ProcessId")
-                if name == "Codex.exe" or (name == "codex.exe" and ("app-server" in cmd or "OpenAI.Codex" in cmd)):
+                if name.lower() == "codex.exe":
                     hits.append(f"{pid} {name}")
             return hits
-        output = subprocess.check_output(["ps", "-axo", "pid=,comm=,args="], text=True)
+        output = subprocess.check_output(
+            ["ps", "-axo", "pid=,comm=,args="],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         hits = []
         for line in output.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 2:
+                continue
+            comm = Path(parts[1]).name.lower()
             lower = line.lower()
-            if "codex" in lower and ("app-server" in lower or "openai.codex" in lower or "codex desktop" in lower):
+            is_cli = comm == "codex"
+            is_desktop = "openai.codex" in lower or "codex desktop" in lower
+            if is_cli or is_desktop:
                 hits.append(line.strip())
         return hits
     except Exception:
-        return []
+        # Fail closed: an apply must never continue when process safety is unknown.
+        return ["process_probe_failed"]
 
 
-def wait_for_codex_exit() -> None:
-    while codex_processes_running():
+def wait_for_codex_exit(timeout_seconds: int) -> list[str]:
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        running = codex_processes_running()
+        if not running:
+            return []
+        if running == ["process_probe_failed"] or time.monotonic() >= deadline:
+            return running
         time.sleep(2)
 
 
@@ -266,19 +329,25 @@ def report_thread_metadata_bloat(
         report("thread_metadata_bloat skipped_missing_threads_columns")
         return
     archived_expr = "COALESCE(archived,0)=0" if "archived" in columns else "archived_at is null"
-    preview_col = "first_user_message" if "first_user_message" in columns else None
+    preview_col = (
+        "preview"
+        if "preview" in columns
+        else "first_user_message"
+        if "first_user_message" in columns
+        else None
+    )
     if preview_col:
         row = conn.execute(
             f"""
             select
               count(*),
               coalesce(sum(length(title)), 0),
-              coalesce(sum(length(first_user_message)), 0),
+              coalesce(sum(length("{preview_col}")), 0),
               coalesce(max(length(title)), 0),
-              coalesce(max(length(first_user_message)), 0),
+              coalesce(max(length("{preview_col}")), 0),
               sum(case when length(title) > ? then 1 else 0 end),
-              sum(case when length(first_user_message) > ? then 1 else 0 end),
-              sum(case when length(first_user_message) > 10000 then 1 else 0 end)
+              sum(case when length("{preview_col}") > ? then 1 else 0 end),
+              sum(case when length("{preview_col}") > 10000 then 1 else 0 end)
             from threads
             where {archived_expr}
             """,
@@ -312,12 +381,13 @@ def report_thread_metadata_bloat(
 
     report(f"thread_active_rows {active_rows}")
     report(f"thread_title_chars {title_chars}")
-    report(f"thread_first_user_message_chars {preview_chars}")
+    report(f"thread_preview_column {preview_col or 'none'}")
+    report(f"thread_preview_chars {preview_chars}")
     report(f"thread_max_title_chars {max_title}")
-    report(f"thread_max_first_user_message_chars {max_preview}")
+    report(f"thread_max_preview_chars {max_preview}")
     report(f"thread_titles_over_limit {title_over_limit or 0}")
-    report(f"thread_first_user_message_over_limit {preview_over_limit or 0}")
-    report(f"thread_first_user_message_over_10k {preview_over_10k or 0}")
+    report(f"thread_previews_over_limit {preview_over_limit or 0}")
+    report(f"thread_previews_over_10k {preview_over_10k or 0}")
 
 
 def repair_thread_metadata_bloat(
@@ -335,34 +405,56 @@ def repair_thread_metadata_bloat(
         report("thread_metadata_repair skipped_missing_threads_columns")
         return
     columns = table_columns(conn, "threads")
-    has_preview = "first_user_message" in columns
+    preview_col = (
+        "preview"
+        if "preview" in columns
+        else "first_user_message"
+        if "first_user_message" in columns
+        else None
+    )
+    reference_col = "first_user_message" if "first_user_message" in columns else preview_col
+    pinned_expr = "COALESCE(is_pinned,0)" if "is_pinned" in columns else "0"
+    legacy_pinned = load_pinned(codex_home)
     archived_expr = "COALESCE(archived,0)=0" if "archived" in columns else "archived_at is null"
-    select_preview = "first_user_message" if has_preview else "''"
+    select_preview = f'"{preview_col}"' if preview_col else "''"
+    select_reference = f'"{reference_col}"' if reference_col else "''"
     rows = conn.execute(
         f"""
-        select id, title, {select_preview}
+        select id, title, {select_preview}, {select_reference}, {pinned_expr}
         from threads
         where {archived_expr}
           and (
             length(title) > ?
-            {"or length(first_user_message) > ?" if has_preview else ""}
+            {f'or length("{preview_col}") > ?' if preview_col else ""}
           )
         """,
-        (title_limit, preview_limit) if has_preview else (title_limit,),
+        (title_limit, preview_limit) if preview_col else (title_limit,),
     ).fetchall()
 
     repairs: list[ThreadMetadataRepair] = []
-    for thread_id, title, preview in rows:
+    for thread_id, title, preview, reference, is_pinned in rows:
+        if bool(is_pinned) or str(thread_id) in legacy_pinned:
+            continue
         old_title = title or ""
         old_preview = preview or ""
-        new_title = bounded_text(old_title, title_limit)
-        new_preview = bounded_text(old_preview, preview_limit) if has_preview else ""
+        reference_text = reference or ""
+        implicit_title = old_title.strip() in {
+            old_preview.strip(),
+            reference_text.strip(),
+        }
+        new_title = (
+            bounded_text(old_title, title_limit)
+            if implicit_title and len(old_title) > title_limit
+            else old_title
+        )
+        new_preview = bounded_text(old_preview, preview_limit) if preview_col else ""
         if new_title != old_title or new_preview != old_preview:
             repairs.append(
                 ThreadMetadataRepair(
                     str(thread_id),
                     old_title,
                     new_title,
+                    preview_col or "",
                     old_preview,
                     new_preview,
                 )
@@ -394,16 +486,17 @@ def repair_thread_metadata_bloat(
                 "thread_id": item.thread_id,
                 "old_title": item.old_title,
                 "new_title": item.new_title,
-                "old_first_user_message": item.old_preview,
-                "new_first_user_message": item.new_preview,
+                "preview_column": item.preview_column,
+                "old_preview": item.old_preview,
+                "new_preview": item.new_preview,
             }
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     cur = conn.cursor()
     for item in repairs:
-        if has_preview:
+        if item.preview_column:
             cur.execute(
-                "update threads set title=?, first_user_message=? where id=?",
+                f'update threads set title=?, "{item.preview_column}"=? where id=?',
                 (item.new_title, item.new_preview, item.thread_id),
             )
         else:
@@ -411,8 +504,6 @@ def repair_thread_metadata_bloat(
                 "update threads set title=? where id=?",
                 (item.new_title, item.thread_id),
             )
-        if item.new_title and item.new_title != item.old_title:
-            append_session_index_name(codex_home, item.thread_id, item.new_title)
     report("thread_metadata_repair applied")
     report(f"thread_metadata_repair_manifest {manifest}")
     write_thread_metadata_restore_script(manifest, codex_home / "state_5.sqlite", backup_root)
@@ -420,23 +511,25 @@ def repair_thread_metadata_bloat(
 
 def write_thread_metadata_restore_script(manifest: Path, state_db: Path, backup_root: Path) -> None:
     restore = backup_root / "restore-thread-metadata.py"
+    manifest_json = json.dumps(str(manifest))
+    state_db_json = json.dumps(str(state_db))
     restore.write_text(
         f'''import json
 import sqlite3
 from pathlib import Path
 
-manifest = Path(r"{manifest}")
-db = Path(r"{state_db}")
+manifest = Path({manifest_json})
+db = Path({state_db_json})
 conn = sqlite3.connect(db)
 conn.execute("pragma busy_timeout=10000")
 cols = {{row[1] for row in conn.execute('pragma table_info("threads")').fetchall()}}
-has_preview = "first_user_message" in cols
 for line in manifest.read_text(encoding="utf-8").splitlines():
     rec = json.loads(line)
-    if has_preview:
+    preview_column = rec.get("preview_column", "")
+    if preview_column in cols:
         conn.execute(
-            "update threads set title=?, first_user_message=? where id=?",
-            (rec["old_title"], rec["old_first_user_message"], rec["thread_id"]),
+            f'update threads set title=?, "{{preview_column}}"=? where id=?',
+            (rec["old_title"], rec["old_preview"], rec["thread_id"]),
         )
     else:
         conn.execute(
@@ -454,32 +547,36 @@ conn.close()
 def normalize_sqlite_paths(conn: sqlite3.Connection, apply: bool) -> int:
     cur = conn.cursor()
     total = 0
-    tables = [
-        row[0]
-        for row in cur.execute(
-            "select name from sqlite_master where type='table' and name not like 'sqlite_%'"
-        )
-    ]
-    for table in tables:
-        cols = cur.execute(f'pragma table_info("{table}")').fetchall()
-        text_cols = [col[1] for col in cols if "TEXT" in (col[2] or "").upper() or col[2] == ""]
-        for col in text_cols:
+    allowed_columns = {"threads": ("cwd", "rollout_path")}
+    for table, candidate_columns in allowed_columns.items():
+        columns = table_columns(conn, table)
+        for col in candidate_columns:
+            if col not in columns:
+                continue
             rows = cur.execute(
                 f'select rowid, "{col}" from "{table}" where "{col}" like ?',
                 ("\\\\?\\%",),
             ).fetchall()
             changed = 0
+            skipped_long = 0
             for rowid, value in rows:
-                if isinstance(value, str) and value.startswith("\\\\?\\"):
-                    changed += 1
-                    if apply:
-                        cur.execute(
-                            f'update "{table}" set "{col}"=? where rowid=?',
-                            (normalize_extended_path(value), rowid),
-                        )
+                if not isinstance(value, str) or not value.startswith("\\\\?\\"):
+                    continue
+                normalized = normalize_extended_path(value)
+                if platform.system() == "Windows" and len(normalized) >= 248:
+                    skipped_long += 1
+                    continue
+                changed += 1
+                if apply:
+                    cur.execute(
+                        f'update "{table}" set "{col}"=? where rowid=?',
+                        (normalized, rowid),
+                    )
             if changed:
                 report(f"extended_paths {table}.{col} {changed}")
                 total += changed
+            if skipped_long:
+                report(f"extended_paths_skipped_long {table}.{col} {skipped_long}")
     if total == 0:
         report("extended_paths 0")
     return total
@@ -492,16 +589,47 @@ def active_session_candidates(
 ) -> list[SessionCandidate]:
     sessions_root = codex_home / "sessions"
     sessions_root_canonical = canonical_path(sessions_root)
-    cutoff = int((datetime.now() - timedelta(days=archive_older_than_days)).timestamp())
-    pinned = load_pinned(codex_home)
+    cutoff_ms = int((datetime.now() - timedelta(days=archive_older_than_days)).timestamp() * 1000)
+    legacy_pinned = load_pinned(codex_home)
+    columns = table_columns(conn, "threads")
+    active_expr = "COALESCE(archived,0)=0" if "archived" in columns else "archived_at is null"
+    pinned_expr = "COALESCE(is_pinned,0)" if "is_pinned" in columns else "0"
+    recency_ms_expr = "recency_at_ms" if "recency_at_ms" in columns else "NULL"
+    recency_expr = "recency_at" if "recency_at" in columns else "NULL"
+    updated_ms_expr = "updated_at_ms" if "updated_at_ms" in columns else "NULL"
+    updated_expr = "updated_at" if "updated_at" in columns else "NULL"
     rows = conn.execute(
-        "select id, title, rollout_path, updated_at from threads where archived_at is null"
+        f"""
+        select id, title, rollout_path, {pinned_expr},
+               {recency_ms_expr}, {recency_expr}, {updated_ms_expr}, {updated_expr}
+        from threads
+        where {active_expr}
+        """
     ).fetchall()
     candidates: list[SessionCandidate] = []
-    for thread_id, title, rollout_path, updated_at in rows:
-        if thread_id in pinned or not rollout_path:
+    for (
+        thread_id,
+        title,
+        rollout_path,
+        is_pinned,
+        recency_at_ms,
+        recency_at,
+        updated_at_ms,
+        updated_at,
+    ) in rows:
+        if bool(is_pinned) or thread_id in legacy_pinned or not rollout_path:
             continue
-        if updated_at is not None and int(updated_at) >= cutoff:
+        effective_recency_ms = None
+        for value, already_ms in (
+            (recency_at_ms, True),
+            (recency_at, False),
+            (updated_at_ms, True),
+            (updated_at, False),
+        ):
+            if value is not None and int(value) > 0:
+                effective_recency_ms = int(value) if already_ms else int(value) * 1000
+                break
+        if effective_recency_ms is None or effective_recency_ms >= cutoff_ms:
             continue
         source = Path(rollout_path)
         if not source.exists():
@@ -511,7 +639,14 @@ def active_session_candidates(
         except ValueError:
             continue
         candidates.append(
-            SessionCandidate(source.stat().st_size, thread_id, title or "", source, relative, updated_at)
+            SessionCandidate(
+                source.stat().st_size,
+                thread_id,
+                title or "",
+                source,
+                relative,
+                effective_recency_ms,
+            )
         )
     candidates.sort(key=lambda item: item.size, reverse=True)
     return candidates
@@ -543,22 +678,37 @@ def archive_sessions(
     archive_root.mkdir(parents=True, exist_ok=True)
     now = int(time.time())
     cur = conn.cursor()
-    with manifest.open("w", encoding="utf-8") as handle:
-        for item in candidates:
-            dest = archive_root / item.relative
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(item.source), str(dest))
-            record = {
-                "thread_id": item.thread_id,
-                "bytes": item.size,
-                "from": str(item.source),
-                "to": str(dest),
-            }
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-            cur.execute(
-                "update threads set rollout_path=?, archived=1, archived_at=? where id=?",
-                (str(dest), now, item.thread_id),
-            )
+    try:
+        with manifest.open("w", encoding="utf-8") as handle:
+            for item in candidates:
+                dest = archive_root / item.relative
+                record = {
+                    "thread_id": item.thread_id,
+                    "bytes": item.size,
+                    "from": str(item.source),
+                    "to": str(dest),
+                }
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+                move_with_retry(item.source, dest)
+                try:
+                    cur.execute(
+                        "update threads set rollout_path=?, archived=1, archived_at=? where id=?",
+                        (str(dest), now, item.thread_id),
+                    )
+                    conn.commit()
+                except Exception:
+                    if dest.exists() and not item.source.exists():
+                        move_with_retry(dest, item.source)
+                    raise
+    except Exception:
+        remove_empty_tree(archive_root)
+        try:
+            archive_root.parent.rmdir()
+        except OSError:
+            pass
+        raise
     write_session_restore_script(manifest, codex_home / "state_5.sqlite", backup_root)
     report(f"archived_sessions_root {archive_root}")
     report(f"archived_sessions_manifest {manifest}")
@@ -566,14 +716,17 @@ def archive_sessions(
 
 def write_session_restore_script(manifest: Path, state_db: Path, backup_root: Path) -> None:
     restore = backup_root / "restore-sessions.py"
+    manifest_json = json.dumps(str(manifest))
+    state_db_json = json.dumps(str(state_db))
     restore.write_text(
         f'''import json
 import shutil
 import sqlite3
+import time
 from pathlib import Path
 
-manifest = Path(r"{manifest}")
-db = Path(r"{state_db}")
+manifest = Path({manifest_json})
+db = Path({state_db_json})
 conn = sqlite3.connect(db)
 conn.execute("pragma busy_timeout=10000")
 for line in manifest.read_text(encoding="utf-8").splitlines():
@@ -582,7 +735,17 @@ for line in manifest.read_text(encoding="utf-8").splitlines():
     dest = Path(rec["from"])
     if src.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dest))
+        last_error = None
+        for attempt in range(5):
+            try:
+                shutil.move(str(src), str(dest))
+                last_error = None
+                break
+            except OSError as exc:
+                last_error = exc
+                time.sleep(0.2 * (attempt + 1))
+        if last_error is not None:
+            raise last_error
     if rec.get("thread_id"):
         conn.execute(
             "update threads set rollout_path=?, archived=0, archived_at=NULL where id=?",
@@ -631,7 +794,9 @@ def prune_config(codex_home: Path, backup_root: Path, apply: bool, write_artifac
         )
     report(f"config_prune_candidates {len(removed)}")
     if apply and removed:
-        path.write_text("\n".join(out) + "\n", encoding="utf-8")
+        temp_path = path.with_suffix(path.suffix + ".keep-codex-fast.tmp")
+        temp_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+        os.replace(temp_path, path)
         report("config_pruned applied")
 
 
@@ -654,13 +819,56 @@ def move_stale_worktrees(codex_home: Path, backup_root: Path, days: int, stamp: 
         for source in candidates:
             dest = archive_root / source.name
             item_size = size_bytes(source)
-            shutil.move(str(source), str(dest))
             handle.write(json.dumps({"from": str(source), "to": str(dest), "bytes": item_size}) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            move_with_retry(source, dest)
+    write_worktree_restore_script(manifest, backup_root)
     report(f"worktree_archive_root {archive_root}")
     report(f"worktree_manifest {manifest}")
 
 
-def rotate_logs(codex_home: Path, threshold_mb: int, stamp: str, apply: bool) -> None:
+def write_worktree_restore_script(manifest: Path, backup_root: Path) -> None:
+    restore = backup_root / "restore-worktrees.py"
+    manifest_json = json.dumps(str(manifest))
+    restore.write_text(
+        f'''import json
+import shutil
+import time
+from pathlib import Path
+
+manifest = Path({manifest_json})
+for line in manifest.read_text(encoding="utf-8").splitlines():
+    rec = json.loads(line)
+    src = Path(rec["to"])
+    dest = Path(rec["from"])
+    if not src.exists():
+        continue
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    last_error = None
+    for attempt in range(5):
+        try:
+            shutil.move(str(src), str(dest))
+            last_error = None
+            break
+        except OSError as exc:
+            last_error = exc
+            time.sleep(0.2 * (attempt + 1))
+    if last_error is not None:
+        raise last_error
+''',
+        encoding="utf-8",
+    )
+    report(f"worktree_restore_script {restore}")
+
+
+def rotate_logs(
+    codex_home: Path,
+    backup_root: Path,
+    threshold_mb: int,
+    stamp: str,
+    apply: bool,
+) -> None:
     files = [path for path in codex_home.glob("logs_2.sqlite*") if path.is_file()]
     total = sum(path.stat().st_size for path in files)
     report(f"logs_mb {mb(total)}")
@@ -670,9 +878,50 @@ def rotate_logs(codex_home: Path, threshold_mb: int, stamp: str, apply: bool) ->
     if apply and files:
         archive_root = codex_home / "archived_logs" / f"keep-codex-fast-{stamp}"
         archive_root.mkdir(parents=True, exist_ok=True)
-        for path in files:
-            shutil.move(str(path), str(archive_root / path.name))
+        manifest = backup_root / "moved-logs.jsonl"
+        with manifest.open("w", encoding="utf-8") as handle:
+            for path in files:
+                destination = archive_root / path.name
+                handle.write(json.dumps({"from": str(path), "to": str(destination)}) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+                move_with_retry(path, destination)
+        write_log_restore_script(manifest, backup_root)
         report(f"logs_archive_root {archive_root}")
+
+
+def write_log_restore_script(manifest: Path, backup_root: Path) -> None:
+    restore = backup_root / "restore-logs.py"
+    manifest_json = json.dumps(str(manifest))
+    restore.write_text(
+        f'''import json
+import shutil
+import time
+from pathlib import Path
+
+manifest = Path({manifest_json})
+for line in manifest.read_text(encoding="utf-8").splitlines():
+    rec = json.loads(line)
+    src = Path(rec["to"])
+    dest = Path(rec["from"])
+    if not src.exists():
+        continue
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    last_error = None
+    for attempt in range(5):
+        try:
+            shutil.move(str(src), str(dest))
+            last_error = None
+            break
+        except OSError as exc:
+            last_error = exc
+            time.sleep(0.2 * (attempt + 1))
+    if last_error is not None:
+        raise last_error
+''',
+        encoding="utf-8",
+    )
+    report(f"log_restore_script {restore}")
 
 
 def top_node_processes(details: bool) -> None:
@@ -681,12 +930,18 @@ def top_node_processes(details: bool) -> None:
     try:
         if system == "Windows":
             command = (
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); "
                 "Get-Process node -ErrorAction SilentlyContinue | "
                 "Sort-Object WorkingSet64 -Descending | Select-Object -First 10 "
                 "Id,ProcessName,@{n='MB';e={[math]::Round($_.WorkingSet64/1MB,1)}},Path | "
                 "ConvertTo-Json -Compress"
             )
-            output = subprocess.check_output(["powershell", "-NoProfile", "-Command", command], text=True)
+            output = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", command],
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
             if not output.strip():
                 return
             data = json.loads(output)
@@ -697,7 +952,12 @@ def top_node_processes(details: bool) -> None:
                 else:
                     report(f"node_mb {row.get('MB')} process=node")
             return
-        output = subprocess.check_output(["ps", "-axo", "pid=,rss=,comm=,args="], text=True)
+        output = subprocess.check_output(
+            ["ps", "-axo", "pid=,rss=,comm=,args="],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         rows = []
         for line in output.splitlines():
             parts = line.strip().split(None, 3)
@@ -732,11 +992,22 @@ def run(args: argparse.Namespace) -> int:
     running = codex_processes_running()
     if args.apply and running and args.wait_for_codex_exit:
         report("waiting_for_codex_exit")
-        wait_for_codex_exit()
-        running = []
+        running = wait_for_codex_exit(args.wait_timeout_seconds)
+    blocked_apply = bool(args.apply and running)
 
-    effective_apply = bool(args.apply and not running)
-    effective_backup = bool(effective_apply or args.backup_only)
+    action_requested = any(
+        (
+            args.archive_sessions,
+            args.repair_thread_metadata_bloat,
+            args.normalize_extended_paths,
+            args.prune_config,
+            args.move_stale_worktrees,
+            args.rotate_logs,
+        )
+    )
+    apply_allowed = bool(args.apply and not running)
+    effective_apply = bool(apply_allowed and action_requested)
+    effective_backup = bool(apply_allowed or args.backup_only)
     requested_mode = "apply" if args.apply else "backup-only" if args.backup_only else "report"
     effective_mode = "apply" if effective_apply else "backup-only" if effective_backup else "report"
     if args.details:
@@ -761,51 +1032,81 @@ def run(args: argparse.Namespace) -> int:
             else:
                 report(f"blocking_process codex_process_{index:03d}")
 
+    if args.apply and not action_requested:
+        report("apply_no_actions explicit_action_flag_required=true")
+
     if effective_backup:
         backup_metadata(codex_home, backup_root)
 
     state_db = codex_home / "state_5.sqlite"
     if state_db.exists():
         conn = sqlite_connect(state_db, readonly=not effective_apply)
-        conn.execute("pragma busy_timeout=10000")
-        normalize_sqlite_paths(conn, effective_apply)
-        report_thread_metadata_bloat(
-            conn,
-            title_limit=args.thread_title_limit,
-            preview_limit=args.thread_preview_limit,
-        )
-        repair_thread_metadata_bloat(
-            conn,
-            codex_home,
-            backup_root,
-            apply=effective_apply and args.repair_thread_metadata_bloat,
-            details=args.details,
-            title_limit=args.thread_title_limit,
-            preview_limit=args.thread_preview_limit,
-        )
-        candidates = active_session_candidates(conn, codex_home, args.archive_older_than_days)
-        archive_sessions(conn, candidates, codex_home, backup_root, stamp, effective_apply, args.details)
-        if effective_apply:
-            conn.commit()
-            try:
-                conn.execute("pragma wal_checkpoint(truncate)")
-            except Exception as exc:
-                report(f"wal_checkpoint_skipped {exc}")
-            try:
-                conn.execute("pragma optimize")
-            except Exception as exc:
-                report(f"sqlite_optimize_skipped {exc}")
-        conn.close()
+        try:
+            conn.execute("pragma busy_timeout=10000")
+            normalize_sqlite_paths(conn, effective_apply and args.normalize_extended_paths)
+            report_thread_metadata_bloat(
+                conn,
+                title_limit=args.thread_title_limit,
+                preview_limit=args.thread_preview_limit,
+            )
+            repair_thread_metadata_bloat(
+                conn,
+                codex_home,
+                backup_root,
+                apply=effective_apply and args.repair_thread_metadata_bloat,
+                details=args.details,
+                title_limit=args.thread_title_limit,
+                preview_limit=args.thread_preview_limit,
+            )
+            candidates = active_session_candidates(conn, codex_home, args.archive_older_than_days)
+            archive_sessions(
+                conn,
+                candidates,
+                codex_home,
+                backup_root,
+                stamp,
+                effective_apply and args.archive_sessions,
+                args.details,
+            )
+            if effective_apply:
+                conn.commit()
+                try:
+                    conn.execute("pragma wal_checkpoint(truncate)")
+                except Exception as exc:
+                    report(f"wal_checkpoint_skipped {exc}")
+                try:
+                    conn.execute("pragma optimize")
+                except Exception as exc:
+                    report(f"sqlite_optimize_skipped {exc}")
+        finally:
+            conn.close()
     else:
         report("state_db_missing")
 
-    prune_config(codex_home, backup_root, effective_apply, effective_backup)
-    move_stale_worktrees(codex_home, backup_root, args.worktree_older_than_days, stamp, effective_apply)
-    rotate_logs(codex_home, args.rotate_logs_above_mb, stamp, effective_apply)
+    prune_config(
+        codex_home,
+        backup_root,
+        effective_apply and args.prune_config,
+        effective_backup,
+    )
+    move_stale_worktrees(
+        codex_home,
+        backup_root,
+        args.worktree_older_than_days,
+        stamp,
+        effective_apply and args.move_stale_worktrees,
+    )
+    rotate_logs(
+        codex_home,
+        backup_root,
+        args.rotate_logs_above_mb,
+        stamp,
+        effective_apply and args.rotate_logs,
+    )
     verify_sizes(codex_home)
     top_node_processes(args.details)
     report("done")
-    return 0
+    return 3 if blocked_apply else 0
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -824,9 +1125,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Include raw thread IDs, titles, paths, and process paths in output.",
     )
     parser.add_argument("--wait-for-codex-exit", action="store_true", help="Wait until Codex exits before applying.")
+    parser.add_argument("--wait-timeout-seconds", type=int, default=300)
     parser.add_argument("--codex-home", help="Override Codex home. Defaults to CODEX_HOME or ~/.codex.")
     parser.add_argument("--backup-root", help="Override backup output folder.")
-    parser.add_argument("--archive-older-than-days", type=int, default=10)
+    parser.add_argument("--archive-older-than-days", type=int, default=30)
     parser.add_argument("--worktree-older-than-days", type=int, default=7)
     parser.add_argument("--rotate-logs-above-mb", type=int, default=64)
     parser.add_argument(
@@ -846,6 +1148,31 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="With --apply, trim oversized thread title/preview metadata. Default --apply only reports candidates.",
     )
+    parser.add_argument(
+        "--archive-sessions",
+        action="store_true",
+        help="Archive eligible old, unpinned sessions after backup.",
+    )
+    parser.add_argument(
+        "--normalize-extended-paths",
+        action="store_true",
+        help="Normalize supported Windows extended-path metadata fields.",
+    )
+    parser.add_argument(
+        "--prune-config",
+        action="store_true",
+        help="Prune missing or temporary project blocks from config.toml.",
+    )
+    parser.add_argument(
+        "--move-stale-worktrees",
+        action="store_true",
+        help="Move stale worktrees to the archive and write a restore script.",
+    )
+    parser.add_argument(
+        "--rotate-logs",
+        action="store_true",
+        help="Rotate oversized logs_2.sqlite files and write a restore script.",
+    )
     args = parser.parse_args(argv)
     if args.apply and args.backup_only:
         parser.error("--apply and --backup-only cannot be used together")
@@ -853,6 +1180,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("--thread-title-limit must be at least 20")
     if args.thread_preview_limit < args.thread_title_limit:
         parser.error("--thread-preview-limit must be greater than or equal to --thread-title-limit")
+    if args.wait_timeout_seconds < 1:
+        parser.error("--wait-timeout-seconds must be at least 1")
     return args
 
 

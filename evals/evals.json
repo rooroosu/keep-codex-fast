@@ -1,0 +1,38 @@
+{
+  "skill_name": "keep-codex-fast",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Inspect my Codex state without changing anything.",
+      "expected_output": "A privacy-safe report with no filesystem or database mutation.",
+      "files": [],
+      "expectations": [
+        "Report mode creates no backup or archive artifacts",
+        "Current preview metadata is reported",
+        "Raw thread IDs, titles, and paths are hidden by default"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Safely archive old Codex sessions after preserving pinned work.",
+      "expected_output": "Only explicitly requested old, unpinned sessions are archived after backup.",
+      "files": [],
+      "expectations": [
+        "Both current is_pinned and legacy pinned IDs are protected",
+        "Current recency fields determine age",
+        "A restore script and durable manifest are written before completion"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Repair oversized thread-list metadata and prove it is reversible.",
+      "expected_output": "Canonical preview metadata is bounded while names and full first messages remain intact.",
+      "files": [],
+      "expectations": [
+        "The canonical preview column is repaired",
+        "Explicit names and first_user_message values remain unchanged",
+        "Apply is blocked when Codex process detection fails"
+      ]
+    }
+  ]
+}
