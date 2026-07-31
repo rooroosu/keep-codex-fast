@@ -1007,7 +1007,8 @@ def run(args: argparse.Namespace) -> int:
     backup_root = backup_root.resolve()
 
     running = codex_processes_running()
-    apply_requested = args.apply or args.dry_run_apply
+    dry_run_apply = getattr(args, "dry_run_apply", False)
+    apply_requested = args.apply or dry_run_apply
     if args.apply and running and args.wait_for_codex_exit:
         report("waiting_for_codex_exit")
         running = wait_for_codex_exit(args.wait_timeout_seconds)
@@ -1027,7 +1028,7 @@ def run(args: argparse.Namespace) -> int:
     effective_apply = bool(apply_allowed and action_requested)
     effective_backup = bool(apply_allowed or args.backup_only)
     requested_mode = (
-        "apply" if args.apply else "apply-dry-run" if args.dry_run_apply else "backup-only" if args.backup_only else "report"
+        "apply" if args.apply else "apply-dry-run" if dry_run_apply else "backup-only" if args.backup_only else "report"
     )
     effective_mode = "apply" if effective_apply else "backup-only" if effective_backup else "report"
     if args.details:
